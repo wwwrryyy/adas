@@ -1,146 +1,101 @@
 """
 model.py
 ========
-Spiking U-Net (S-UNet) for SAR despeckle filtering.
+Lightweight single-pass (T=1) RGB U-Net for ADAS adverse weather denoising.
 
-Architecture: Encoder-decoder with skip connections, LIF neurons at every block,
-and raw V_mem readout at the final layer. Designed for static temporal unrolling
-during ONNX export.
+Architecture: Encoder-decoder with skip connections using Conv2d + BatchNorm2d + SiLU
+blocks and nearest-neighbor upsampling for deterministic TensorRT / QNN / TIDL export.
+Supports single RGB frames (in_channels=3) or stacked temporal frames (e.g., in_channels=9).
 """
 
 import torch
 import torch.nn as nn
-import snntorch as snn
-from snntorch import surrogate
 
 
-class SpikingConvBlock(nn.Module):
-    """Conv2d → BatchNorm → LIF neuron block."""
+class ConvBlock(nn.Module):
+    """Conv2d -> BatchNorm2d -> SiLU block."""
 
-    def __init__(self, in_ch: int, out_ch: int, stride: int = 1, beta: float = 0.85):
+    def __init__(self, in_ch: int, out_ch: int, stride: int = 1):
         super().__init__()
-        spike_grad = surrogate.fast_sigmoid(slope=25)
-        self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1)
-        self.bn = nn.BatchNorm2d(out_ch)
-        self.lif = snn.Leaky(beta=beta, spike_grad=spike_grad, init_hidden=False)
-
-    def init_mem(self):
-        return self.lif.init_leaky()
-
-    def forward(self, x: torch.Tensor, mem: torch.Tensor):
-        """Returns (spike, mem)."""
-        cur = self.bn(self.conv(x))
-        spk, mem = self.lif(cur, mem)
-        return spk, mem
-
-
-class SpikingTransConvBlock(nn.Module):
-    """ConvTranspose2d → BatchNorm → LIF neuron block."""
-
-    def __init__(self, in_ch: int, out_ch: int, beta: float = 0.85):
-        super().__init__()
-        spike_grad = surrogate.fast_sigmoid(slope=25)
-        self.tconv = nn.ConvTranspose2d(
-            in_ch, out_ch, kernel_size=3, stride=2, padding=1, output_padding=1
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.SiLU(inplace=True),
         )
-        self.bn = nn.BatchNorm2d(out_ch)
-        self.lif = snn.Leaky(beta=beta, spike_grad=spike_grad, init_hidden=False)
 
-    def init_mem(self):
-        return self.lif.init_leaky()
-
-    def forward(self, x: torch.Tensor, mem: torch.Tensor):
-        """Returns (spike, mem)."""
-        cur = self.bn(self.tconv(x))
-        spk, mem = self.lif(cur, mem)
-        return spk, mem
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
 
 
-class SpikingUNet(nn.Module):
-    """Spiking U-Net (S-UNet) for SAR despeckle filtering.
+class UpConvBlock(nn.Module):
+    """Nearest-neighbor 2x upsample followed by Conv2d -> BatchNorm2d -> SiLU."""
 
-    Encoder:  3 spiking conv blocks with spatial downsampling (stride=2).
-    Decoder:  2 spiking transposed-conv blocks with skip connections,
-              plus a final 1x1 conv whose V_mem is the continuous output.
-    Readout:  Raw membrane potential at the final timestep T (no spike count).
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.SiLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class LightweightUNet(nn.Module):
+    """Single-pass lightweight CNN U-Net for real-time weather restoration.
 
     Args:
-        in_channels: Number of input channels (1 for grayscale SAR).
-        base_ch: Base channel count (doubled at each encoder stage).
-        num_steps: Number of spiking timesteps T.
-        beta: LIF membrane decay rate.
+        in_channels: Input channel count (3 for single RGB frame, 9 for 3-frame RGB stack).
+        out_channels: Output channel count (3 for RGB restored frame).
+        base_ch: Base channel width (doubled at each encoder stage).
     """
 
     def __init__(
         self,
-        in_channels: int = 1,
+        in_channels: int = 3,
+        out_channels: int = 3,
         base_ch: int = 32,
-        num_steps: int = 8,
-        beta: float = 0.85,
     ):
         super().__init__()
-        self.num_steps = num_steps
+        if in_channels <= 0 or out_channels <= 0 or base_ch <= 0:
+            raise ValueError("in_channels, out_channels, and base_ch must be positive.")
+
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.base_ch = base_ch
 
         # --- Encoder ---
-        self.enc1 = SpikingConvBlock(in_channels, base_ch, stride=2, beta=beta)
-        self.enc2 = SpikingConvBlock(base_ch, base_ch * 2, stride=2, beta=beta)
-        self.enc3 = SpikingConvBlock(base_ch * 2, base_ch * 4, stride=1, beta=beta)  # bottleneck
+        self.enc1 = ConvBlock(in_channels, base_ch, stride=2)       # [B, base, H/2, W/2]
+        self.enc2 = ConvBlock(base_ch, base_ch * 2, stride=2)       # [B, base*2, H/4, W/4]
+        self.enc3 = ConvBlock(base_ch * 2, base_ch * 4, stride=1)   # [B, base*4, H/4, W/4]
 
         # --- Decoder ---
-        # dec1 receives bottleneck + skip from enc2 via concatenation
-        self.dec1 = SpikingTransConvBlock(base_ch * 4 + base_ch * 2, base_ch * 2, beta=beta)
-        # dec2 receives dec1 output + skip from enc1 via concatenation
-        self.dec2 = SpikingTransConvBlock(base_ch * 2 + base_ch, base_ch, beta=beta)
+        self.dec1 = UpConvBlock(base_ch * 4 + base_ch * 2, base_ch * 2)  # [B, base*2, H/2, W/2]
+        self.dec2 = UpConvBlock(base_ch * 2 + base_ch, base_ch)          # [B, base, H, W]
 
-        # Final readout conv — we accumulate V_mem here, no LIF
-        spike_grad = surrogate.fast_sigmoid(slope=25)
-        self.out_conv = nn.Conv2d(base_ch, in_channels, kernel_size=1)
-        self.out_lif = snn.Leaky(
-            beta=beta, spike_grad=spike_grad, init_hidden=False, output=True
-        )
+        # --- Continuous [0, 1] pixel readout ---
+        self.out_conv = nn.Conv2d(base_ch, out_channels, kernel_size=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with temporal integration.
+        """Run single-pass weather restoration on [B, C, H, W] input."""
+        if not torch.jit.is_tracing():
+            if x.ndim != 4:
+                raise ValueError(f"Expected 4D tensor [B, C, H, W], got shape {tuple(x.shape)}")
+            if x.shape[1] != self.in_channels:
+                raise ValueError(
+                    f"Expected {self.in_channels} input channels, got {x.shape[1]}"
+                )
+            if x.shape[2] <= 0 or x.shape[3] <= 0 or x.shape[2] % 4 != 0 or x.shape[3] % 4 != 0:
+                raise ValueError(
+                    f"Height and width must be positive multiples of 4, got {(x.shape[2], x.shape[3])}"
+                )
 
-        Args:
-            x: Input tensor [B, C, H, W]. The same frame is presented
-               at every timestep (static image denoising).
+        e1 = self.enc1(x)
+        e2 = self.enc2(e1)
+        e3 = self.enc3(e2)
 
-        Returns:
-            Denoised output [B, C, H, W] from final-timestep V_mem.
-        """
-        # Initialize all membrane potentials
-        mem_e1 = self.enc1.init_mem()
-        mem_e2 = self.enc2.init_mem()
-        mem_e3 = self.enc3.init_mem()
-        mem_d1 = self.dec1.init_mem()
-        mem_d2 = self.dec2.init_mem()
-        mem_out = self.out_lif.init_leaky()
-
-        for t in range(self.num_steps):
-            # Encoder
-            spk_e1, mem_e1 = self.enc1(x, mem_e1)        # [B, base, H/2, W/2]
-            spk_e2, mem_e2 = self.enc2(spk_e1, mem_e2)   # [B, base*2, H/4, W/4]
-            spk_e3, mem_e3 = self.enc3(spk_e2, mem_e3)   # [B, base*4, H/4, W/4]
-
-            # Decoder with skip connections (concatenation)
-            d1_in = torch.cat([spk_e3, spk_e2], dim=1)   # [B, base*6, H/4, W/4]
-            spk_d1, mem_d1 = self.dec1(d1_in, mem_d1)     # [B, base*2, H/2, W/2]
-
-            d2_in = torch.cat([spk_d1, spk_e1], dim=1)   # [B, base*3, H/2, W/2]
-            spk_d2, mem_d2 = self.dec2(d2_in, mem_d2)     # [B, base, H, W]
-
-            # Readout: accumulate V_mem
-            cur_out = self.out_conv(spk_d2)
-            spk_out, mem_out = self.out_lif(cur_out, mem_out)
-
-        # Return V_mem at final timestep — continuous pixel output
-        return torch.sigmoid(mem_out)
-
-    def forward_unrolled(self, x: torch.Tensor) -> torch.Tensor:
-        """Identical to forward() but written without a Python loop.
-
-        Used for ONNX export: the temporal dimension is statically unrolled
-        so the graph contains no dynamic control flow.
-        """
-        return self.forward(x)
+        d1 = self.dec1(torch.cat([e3, e2], dim=1))
+        d2 = self.dec2(torch.cat([d1, e1], dim=1))
+        return torch.sigmoid(self.out_conv(d2))

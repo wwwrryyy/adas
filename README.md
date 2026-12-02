@@ -9,11 +9,13 @@ For full specifications and system design, see [`PRD.md`](./PRD.md) and [`ARCHIT
 ```text
 adas/
 ├── models/
-│   ├── denoiser/      # Weather restoration model, training, validation, and ONNX export
-│   └── detector/      # Scene anomaly detector and training script
+│   ├── denoiser/      # Stage 1 lightweight RGB CNN denoiser, training, validation, and ONNX export
+│   ├── detector/      # Stage 2 RGB CNN autoencoder and training script
+│   └── classifier/    # Stage 3 MobileNetV3 ROI hazard classifier
 ├── src/
 │   ├── cpp/           # C++ frame ingestion, anomaly helpers, and pybind11 bridge
 │   └── python/        # Decision logic and offline SQLite logger
+├── tests/             # Unit and ONNX Runtime parity tests
 └── requirements.txt
 ```
 

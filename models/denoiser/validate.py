@@ -1,31 +1,41 @@
 """
 validate.py
 ============
-PyTorch ↔ ONNX Runtime equivalence validation for the Spiking Despeckler.
+PyTorch <-> ONNX Runtime equivalence validation for the Lightweight CNN Denoiser.
 
-Asserts that the ONNX model produces outputs within 10⁻⁴ tolerance of the
-native PyTorch model, as required by the PRD.
+Asserts that the ONNX model produces outputs within 10^-4 tolerance of the
+native PyTorch model.
 """
 
 import argparse
+import os
 import sys
 
 import numpy as np
 import torch
 import onnxruntime as ort
 
-from model import SpikingUNet
+try:
+    from models.denoiser.model import LightweightUNet
+except ImportError:
+    from model import LightweightUNet
 
 
-def validate(args):
+def validate(args: argparse.Namespace) -> int:
+    if args.num_samples <= 0:
+        raise ValueError("num_samples must be positive.")
+    if args.tolerance < 0:
+        raise ValueError("tolerance must be non-negative.")
+    if not os.path.isfile(args.onnx):
+        raise FileNotFoundError(f"ONNX file not found: {args.onnx}")
     device = torch.device("cpu")
 
     # --- Load PyTorch model ---
-    model = SpikingUNet(
-        in_channels=1,
+    out_channels = args.out_channels if args.out_channels is not None else args.in_channels
+    model = LightweightUNet(
+        in_channels=args.in_channels,
+        out_channels=out_channels,
         base_ch=args.base_ch,
-        num_steps=args.num_steps,
-        beta=args.beta,
     ).to(device)
 
     if args.checkpoint:
@@ -47,8 +57,9 @@ def validate(args):
     rng = np.random.default_rng(args.seed)
 
     for i in range(args.num_samples):
-        # Random test input
-        x_np = rng.random((1, 1, args.height, args.width)).astype(np.float32)
+        # Test both batch=1 and batch=2 on the first sample to verify dynamic batch axis
+        batch_size = 2 if i == 0 else 1
+        x_np = rng.random((batch_size, args.in_channels, args.height, args.width)).astype(np.float32)
         x_pt = torch.from_numpy(x_np)
 
         # PyTorch inference
@@ -82,15 +93,15 @@ def validate(args):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Validate PyTorch ↔ ONNX equivalence for Spiking Despeckler"
+        description="Validate PyTorch <-> ONNX equivalence for Lightweight CNN Denoiser"
     )
     p.add_argument("--checkpoint", type=str, default=None,
                     help="Path to trained .pt checkpoint.")
-    p.add_argument("--onnx", type=str, default="../../exports/despeckler.onnx",
+    p.add_argument("--onnx", type=str, default="exports/adas_denoiser_cnn.onnx",
                     help="Path to exported ONNX model.")
+    p.add_argument("--in-channels", type=int, default=3)
+    p.add_argument("--out-channels", type=int, default=None)
     p.add_argument("--base-ch", type=int, default=32)
-    p.add_argument("--num-steps", type=int, default=8)
-    p.add_argument("--beta", type=float, default=0.85)
     p.add_argument("--height", type=int, default=128)
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--tolerance", type=float, default=1e-4,

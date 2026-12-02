@@ -1,29 +1,36 @@
 """
 export.py
 =========
-PyTorch → ONNX export for the Spiking Despeckler.
+PyTorch -> ONNX export for the Lightweight CNN Weather Denoiser.
 
-Exports the SpikingUNet with static temporal unrolling: the T-step spiking
-loop is traced into the computation graph so the ONNX file contains no
-dynamic control flow and can be run by standard C++ ONNX Runtime.
+Exports the single-pass (T=1) LightweightUNet directly to ONNX for TensorRT / QNN /
+TIDL / ONNX Runtime execution without temporal unrolling.
 """
 
 import os
 import argparse
 
+import onnx
 import torch
 
-from model import SpikingUNet
+try:
+    from models.denoiser.model import LightweightUNet
+except ImportError:
+    from model import LightweightUNet
 
 
-def export_onnx(args):
+def export_onnx(args: argparse.Namespace) -> None:
+    if args.height <= 0 or args.width <= 0 or args.height % 4 != 0 or args.width % 4 != 0:
+        raise ValueError(
+            f"height and width must be positive multiples of 4, got {(args.height, args.width)}"
+        )
     device = torch.device("cpu")  # Export on CPU for portability
+    out_channels = args.out_channels if args.out_channels is not None else args.in_channels
 
-    model = SpikingUNet(
-        in_channels=1,
+    model = LightweightUNet(
+        in_channels=args.in_channels,
+        out_channels=out_channels,
         base_ch=args.base_ch,
-        num_steps=args.num_steps,
-        beta=args.beta,
     ).to(device)
 
     # Load trained weights
@@ -34,10 +41,10 @@ def export_onnx(args):
 
     model.eval()
 
-    dummy = torch.randn(1, 1, args.height, args.width, device=device)
+    dummy = torch.randn(1, args.in_channels, args.height, args.width, device=device)
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
 
-    print(f"[*] Exporting ONNX with T={args.num_steps} static timesteps...")
+    print("[*] Exporting single-pass LightweightUNet to ONNX...")
     torch.onnx.export(
         model,
         dummy,
@@ -54,20 +61,20 @@ def export_onnx(args):
         dynamo=False,
     )
 
+    onnx.checker.check_model(onnx.load(args.output))
     size_kb = os.path.getsize(args.output) / 1024
-    print(f"[+] Exported: {args.output} ({size_kb:.1f} KB)")
-    print(f"    T={args.num_steps} timesteps statically unrolled into graph.")
+    print(f"[+] Exported and verified: {args.output} ({size_kb:.1f} KB)")
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Export Spiking Despeckler to ONNX")
+    p = argparse.ArgumentParser(description="Export Lightweight CNN Denoiser to ONNX")
     p.add_argument("--checkpoint", type=str, default=None,
                     help="Path to trained .pt checkpoint.")
-    p.add_argument("--output", type=str, default="../../exports/despeckler.onnx",
+    p.add_argument("--output", type=str, default="exports/adas_denoiser_cnn.onnx",
                     help="Output ONNX file path.")
+    p.add_argument("--in-channels", type=int, default=3)
+    p.add_argument("--out-channels", type=int, default=None)
     p.add_argument("--base-ch", type=int, default=32)
-    p.add_argument("--num-steps", type=int, default=8)
-    p.add_argument("--beta", type=float, default=0.85)
     p.add_argument("--height", type=int, default=128)
     p.add_argument("--width", type=int, default=128)
     return p.parse_args()

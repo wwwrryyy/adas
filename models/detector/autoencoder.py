@@ -1,123 +1,84 @@
 """
-SNN_Architecture.py
-===================
-Neuromorphic Spiking Neural Network (SNN) Autoencoder for Unsupervised Battlefield
-Baseline Reconstruction and Temporal Visual Noise Filtering.
+autoencoder.py
+==============
+Lightweight single-pass (T=1) RGB CNN Autoencoder for ADAS scene reconstruction.
 
-Architected with PyTorch and snnTorch.
-Uses Leaky Integrate-and-Fire (LIF) neurons with temporal membrane dynamics
-to naturally attenuate transient high-frequency chaotic visual noise (smoke, dust, speckle).
+Replaces multi-step spiking autoencoders with standard Conv2d + BatchNorm2d + SiLU
+blocks and nearest-neighbor upsampling for deterministic ONNX / TensorRT / QNN / TIDL export.
 """
 
 import torch
 import torch.nn as nn
-import snntorch as snn
-from snntorch import surrogate
 
 
-class SNNAutoencoder(nn.Module):
+class CNNAutoencoder(nn.Module):
+    """Single-pass convolutional autoencoder for normal-scene baseline reconstruction.
+
+    Downsamples spatially by 8x into a compressed latent bottleneck so the network
+    cannot learn a trivial identity pass-through on unseen road anomalies.
+
+    Args:
+        in_channels: Input/output channel count (3 for RGB frames).
+        base_ch: Base channel width.
+        latent_ch: Compressed bottleneck channel count.
     """
-    Spiking Neural Network (SNN) Autoencoder.
-    
-    Attributes:
-        beta (float): Membrane potential decay rate (0 < beta < 1).
-        num_steps (int): Number of time steps for temporal processing.
-    """
-    def __init__(self, in_channels=1, beta=0.85, num_steps=5):
-        super(SNNAutoencoder, self).__init__()
+
+    def __init__(self, in_channels: int = 3, base_ch: int = 16, latent_ch: int = 16) -> None:
+        super().__init__()
+        if in_channels <= 0 or base_ch <= 0 or latent_ch <= 0:
+            raise ValueError("in_channels, base_ch, and latent_ch must be positive.")
+
         self.in_channels = in_channels
-        self.beta = beta
-        self.num_steps = num_steps
-        
-        # Fast sigmoid surrogate gradient for spike generation
-        spike_grad = surrogate.fast_sigmoid(slope=25)
-        
-        # --- Encoder Layers ---
-        self.enc_conv1 = nn.Conv2d(in_channels, 16, kernel_size=3, stride=2, padding=1) # -> [B, 16, H/2, W/2]
-        self.lif1 = snn.Leaky(beta=self.beta, spike_grad=spike_grad, init_hidden=False)
-        
-        self.enc_conv2 = nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1)         # -> [B, 32, H/4, W/4]
-        self.lif2 = snn.Leaky(beta=self.beta, spike_grad=spike_grad, init_hidden=False)
-        
-        # --- Bottleneck / Latent Representation ---
-        self.bottleneck_conv = nn.Conv2d(32, 64, kernel_size=3, stride=1, padding=1)
-        self.lif_bottleneck = snn.Leaky(beta=self.beta, spike_grad=spike_grad, init_hidden=False)
-        
-        # --- Decoder Layers ---
-        self.dec_conv1 = nn.ConvTranspose2d(64, 32, kernel_size=3, stride=2, padding=1, output_padding=1) # -> [B, 32, H/2, W/2]
-        self.lif3 = snn.Leaky(beta=self.beta, spike_grad=spike_grad, init_hidden=False)
-        
-        self.dec_conv2 = nn.ConvTranspose2d(32, 16, kernel_size=3, stride=2, padding=1, output_padding=1) # -> [B, 16, H, W]
-        self.lif4 = snn.Leaky(beta=self.beta, spike_grad=spike_grad, init_hidden=False)
-        
-        self.out_conv = nn.Conv2d(16, in_channels, kernel_size=3, stride=1, padding=1)
-        self.sigmoid = nn.Sigmoid()
+        self.base_ch = base_ch
+        self.latent_ch = latent_ch
 
-    def forward_snn(self, x):
-        """
-        Multi-timestep PyTorch SNN forward pass.
-        Input x shape: [Batch, Channels, Height, Width]
-        Returns:
-            reconstruction (Tensor): Reconstructed baseline frame [Batch, Channels, Height, Width]
-            spikes_history (list): Spike activation history for analytical telemetry
-        """
-        # Reset membrane potentials for all LIF neurons
-        mem1 = self.lif1.init_leaky()
-        mem2 = self.lif2.init_leaky()
-        mem_bot = self.lif_bottleneck.init_leaky()
-        mem3 = self.lif3.init_leaky()
-        mem4 = self.lif4.init_leaky()
-        
-        rec_acc = 0.0
-        spikes_history = []
+        self.encoder = nn.Sequential(
+            nn.Conv2d(in_channels, base_ch, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(base_ch, base_ch * 2, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_ch * 2),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(base_ch * 2, base_ch * 4, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(base_ch * 4),
+            nn.SiLU(inplace=True),
+        )
 
-        # Iterate over temporal time steps to accumulate spiking dynamics
-        for t in range(self.num_steps):
-            # Encoder
-            c1 = self.enc_conv1(x)
-            spk1, mem1 = self.lif1(c1, mem1)
-            
-            c2 = self.enc_conv2(spk1)
-            spk2, mem2 = self.lif2(c2, mem2)
-            
-            # Bottleneck
-            c_bot = self.bottleneck_conv(spk2)
-            spk_bot, mem_bot = self.lif_bottleneck(c_bot, mem_bot)
-            
-            # Decoder
-            d1 = self.dec_conv1(spk_bot)
-            spk3, mem3 = self.lif3(d1, mem3)
-            
-            d2 = self.dec_conv2(spk3)
-            spk4, mem4 = self.lif4(d2, mem4)
-            
-            out = self.sigmoid(self.out_conv(spk4))
-            rec_acc = rec_acc + out
-            spikes_history.append(spk_bot)
+        self.bottleneck = nn.Sequential(
+            nn.Conv2d(base_ch * 4, latent_ch, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(latent_ch),
+            nn.SiLU(inplace=True),
+        )
 
-        # Average spatial reconstruction across time steps
-        reconstruction = rec_acc / float(self.num_steps)
-        return reconstruction, spikes_history
+        self.decoder = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(latent_ch, base_ch * 2, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(base_ch * 2),
+            nn.SiLU(inplace=True),
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(base_ch * 2, base_ch, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(base_ch),
+            nn.SiLU(inplace=True),
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(base_ch, base_ch, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(base_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(base_ch, in_channels, kernel_size=3, stride=1, padding=1),
+        )
 
-    def forward(self, x):
-        """
-        Standard forward pass signature for PyTorch & ONNX compatibility.
-        Input shape: [Batch, Channels, Height, Width]
-        Output shape: [Batch, Channels, Height, Width]
-        """
-        reconstruction, _ = self.forward_snn(x)
-        return reconstruction
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Reconstruct normal-scene baseline in [0, 1] for [B, C, H, W] input."""
+        if not torch.jit.is_tracing():
+            if x.ndim != 4:
+                raise ValueError(f"Expected 4D tensor [B, C, H, W], got shape {tuple(x.shape)}")
+            if x.shape[1] != self.in_channels:
+                raise ValueError(
+                    f"Expected {self.in_channels} input channels, got {x.shape[1]}"
+                )
+            if x.shape[2] <= 0 or x.shape[3] <= 0 or x.shape[2] % 8 != 0 or x.shape[3] % 8 != 0:
+                raise ValueError(
+                    f"Height and width must be positive multiples of 8, got {(x.shape[2], x.shape[3])}"
+                )
 
-
-class ONNXExportableSNN(nn.Module):
-    """
-    ONNX-friendly deterministic wrapper for high-throughput edge execution.
-    Fuses temporal LIF decay parameters into continuous recurrent activation ops.
-    """
-    def __init__(self, base_snn):
-        super(ONNXExportableSNN, self).__init__()
-        self.base_snn = base_snn
-
-    def forward(self, x):
-        # Executes SNN baseline reconstruction pass
-        return self.base_snn(x)
+        z = self.bottleneck(self.encoder(x))
+        return torch.sigmoid(self.decoder(z))
